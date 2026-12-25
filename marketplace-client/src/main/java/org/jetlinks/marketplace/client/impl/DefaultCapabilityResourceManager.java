@@ -26,7 +26,11 @@ import org.jetlinks.marketplace.spi.CapabilityMarketplaceClient;
 import org.jetlinks.marketplace.spi.CapabilityProvider;
 import org.jetlinks.marketplace.spi.CapabilityProviders;
 import org.slf4j.event.Level;
+import org.springframework.transaction.ReactiveTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.reactive.TransactionalOperator;
+import org.springframework.transaction.support.DefaultTransactionDefinition;
 import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -44,6 +48,8 @@ public class DefaultCapabilityResourceManager implements CapabilityResourceManag
     private final ReactiveRepository<CapabilityResourceInstallEntity, String> resourceRepository;
     private final List<CapabilityInstalledResourceInterceptor> installedResourceInterceptors;
     private final List<CapabilityInstalledResourcePostProcessor> installedResourcePostProcessors;
+    private final TransactionalOperator independentTransaction;
+    private final TransactionalOperator withoutTransaction;
 
     public DefaultCapabilityResourceManager(CapabilityMarketplaceClient client,
                                             ReactiveRepository<CapabilityResourceInstallEntity, String> resourceRepository) {
@@ -60,6 +66,14 @@ public class DefaultCapabilityResourceManager implements CapabilityResourceManag
                                             ReactiveRepository<CapabilityResourceInstallEntity, String> resourceRepository,
                                             List<CapabilityInstalledResourceInterceptor> installedResourceInterceptors,
                                             List<CapabilityInstalledResourcePostProcessor> installedResourcePostProcessors) {
+        this(client, resourceRepository, installedResourceInterceptors, installedResourcePostProcessors, null);
+    }
+
+    public DefaultCapabilityResourceManager(CapabilityMarketplaceClient client,
+                                            ReactiveRepository<CapabilityResourceInstallEntity, String> resourceRepository,
+                                            List<CapabilityInstalledResourceInterceptor> installedResourceInterceptors,
+                                            List<CapabilityInstalledResourcePostProcessor> installedResourcePostProcessors,
+                                            ReactiveTransactionManager transactionManager) {
         this.client = client;
         this.resourceRepository = resourceRepository;
         this.installedResourceInterceptors = installedResourceInterceptors == null
@@ -68,6 +82,10 @@ public class DefaultCapabilityResourceManager implements CapabilityResourceManag
         this.installedResourcePostProcessors = installedResourcePostProcessors == null
             ? List.of()
             : List.copyOf(installedResourcePostProcessors);
+        this.independentTransaction = transactionManager == null ? null : TransactionalOperator.create(transactionManager,
+            new DefaultTransactionDefinition(TransactionDefinition.PROPAGATION_REQUIRES_NEW));
+        this.withoutTransaction = transactionManager == null ? null : TransactionalOperator.create(transactionManager,
+            new DefaultTransactionDefinition(TransactionDefinition.PROPAGATION_NOT_SUPPORTED));
     }
 
 
@@ -107,43 +125,117 @@ public class DefaultCapabilityResourceManager implements CapabilityResourceManag
                                   Set<String> installingStack) {
         CapabilityProvider provider = CapabilityProviders.getOrThrow(pkg.getInfo().getProvider());
 
-        return installDependencies(pkg, upstream, installingStack)
-            // 依赖版本查询可能跨越远程异步边界，创建 Provider 上下文前先恢复请求语言。
+        Set<String> postCommitTypes = provider.postCommitResourceTypes();
+        Mono<CapabilityContextImpl> context = Mono.defer(() -> installDependencies(pkg, upstream, installingStack))
             .as(LocaleUtils::transform)
-            .flatMap(dependencyResources -> Mono.defer(() -> provider
-                .install(new CapabilityContextImpl(
-                    pkg,
-                    request,
-                    toProviderInstalledResources(installedResources),
-                    toProviderInstalledResources(dependencyResources),
-                    upstream))
-                // Provider 返回资源时仍可能切换线程，安装成功进度需要在同一语言上下文中生成。
+            .map(dependencyResources -> new CapabilityContextImpl(pkg, request,
+                toProviderInstalledResources(installedResources), toProviderInstalledResources(dependencyResources), upstream));
+
+        if (postCommitTypes != null && !postCommitTypes.isEmpty()
+            && (installedResources.stream().anyMatch(resource -> postCommitTypes.contains(resource.getType()))
+                || Optional.ofNullable(pkg.getResources()).orElseGet(List::of).stream()
+                    .anyMatch(resource -> resource != null && postCommitTypes.contains(resource.getType())))) {
+            return saveInStages(provider, context, installedResources, postCommitTypes);
+        }
+
+        return context.flatMap(ctx -> Mono.defer(() -> provider.install(ctx)
+            .as(LocaleUtils::transform)
+            .doOnNext(resource -> emitInstalled(upstream, resource))
+            .collectList()
+            .flatMap(resources -> replaceInstalledResources(provider, pkg, installedResources, resources))));
+    }
+
+    private Mono<Void> saveInStages(CapabilityProvider provider,
+                                    Mono<CapabilityContextImpl> context,
+                                    List<CapabilityResourceInstallEntity> oldResources,
+                                    Set<String> postCommitTypes) {
+        if (independentTransaction == null) {
+            return Mono.error(new IllegalStateException("Post-commit capability installation requires a reactive transaction manager"));
+        }
+        var oldBase = oldResources.stream().filter(resource -> !postCommitTypes.contains(resource.getType())).toList();
+        var oldDeferred = oldResources.stream().filter(resource -> postCommitTypes.contains(resource.getType())).toList();
+        Mono<BaseInstallation> baseInstallation = context.flatMap(ctx -> Mono.defer(() -> provider.install(ctx)
                 .as(LocaleUtils::transform)
-                .doOnNext(resource -> upstream
-                    .emitNext(
-                        ProgressState.progress("message.capability_installed_resource", "安装成功", resource),
-                        Reactors.emitFailureHandler()))
                 .collectList()
-                .flatMap(resources -> {
+                .flatMap(resources -> replaceInstalledResources(provider, ctx.pkg(), oldBase,
+                    checkStageResources(resources, postCommitTypes, false)).thenReturn(new BaseInstallation(ctx, resources)))));
+        // 能力市场入口本身带事务。必须独立提交，而不是等内部 REQUIRED 操作返回。
+        return baseInstallation.as(independentTransaction::transactional)
+            .flatMap(base -> emitInstalled(base.context(), base.resources())
+                .then(installDeferredResources(provider, base, oldDeferred, postCommitTypes)));
+    }
 
-                    // 删除当前升级目标范围内的旧绑定信息.
-                    Mono<Void> task = deleteInstalledResources(installedResources);
+    private Mono<Void> installDeferredResources(CapabilityProvider provider,
+                                                BaseInstallation base,
+                                                List<CapabilityResourceInstallEntity> oldResources,
+                                                Set<String> postCommitTypes) {
+        var context = base.context();
+        return Mono.defer(() -> provider.installAfterCommit(context, List.copyOf(base.resources()))
+                .as(LocaleUtils::transform)
+                .collectList())
+            // 单体部署下指标服务也应使用自己的事务，不参与外层安装事务。
+            .as(withoutTransaction::transactional)
+            .flatMap(resources -> {
+                checkStageResources(resources, postCommitTypes, true);
+                return deleteReinstalledResources(context.pkg(), resources)
+                    .then(replaceInstalledResources(provider, context.pkg(), oldResources, resources))
+                    .as(independentTransaction::transactional)
+                    .then(emitInstalled(context, resources));
+            });
+    }
 
-                    // 创建绑定信息
-                    if (CollectionUtils.isNotEmpty(resources)) {
-                        List<CapabilityResourceInstallEntity> entities = resources
-                            .stream()
-                            .map(resource -> CapabilityResourceInstallEntity.from(resource, pkg))
-                            .toList();
-                        task = task.then(
-                            resourceRepository
-                                .save(entities)
-                                .then(processInstalledResources(provider, entities))
-                        );
-                    }
+    private Mono<Void> deleteReinstalledResources(CapabilityPackage pkg, List<InstalledResource> resources) {
+        // 按产品 dataId 升级时，目标记录可能不含独立存储的附属资源。
+        // 仅刷新 Provider 本次返回的同一资源绑定，不影响其他产品或项目的资源。
+        return Flux.fromIterable(resources)
+            .concatMap(resource -> {
+                var delete = resourceRepository.createDelete();
+                return delete.where(CapabilityResourceInstallEntity::getCapabilityId, pkg.getInfo().getId())
+                    .and(CapabilityResourceInstallEntity::getType, resource.getType())
+                    .and(CapabilityResourceInstallEntity::getResourceId, resource.getResourceId())
+                    .and(CapabilityResourceInstallEntity::getDataId, resource.getDataId())
+                    .execute();
+            })
+            .then();
+    }
 
-                    return task.then();
-                })));
+    private Mono<Void> emitInstalled(CapabilityContextImpl context, List<InstalledResource> resources) {
+        return Mono.<Void>fromRunnable(() -> resources.forEach(resource -> emitInstalled(context.progress(), resource)))
+            .as(LocaleUtils::transform);
+    }
+
+    private List<InstalledResource> checkStageResources(List<InstalledResource> resources,
+                                                         Set<String> postCommitTypes,
+                                                         boolean postCommit) {
+        for (InstalledResource resource : resources) {
+            if (postCommitTypes.contains(resource.getType()) != postCommit) {
+                throw new IllegalStateException("Unexpected resource type for installation stage: " + resource.getType());
+            }
+        }
+        return resources;
+    }
+
+    private Mono<Void> replaceInstalledResources(CapabilityProvider provider,
+                                                  CapabilityPackage pkg,
+                                                  Collection<CapabilityResourceInstallEntity> oldResources,
+                                                  List<InstalledResource> resources) {
+        Mono<Void> task = deleteInstalledResources(oldResources);
+        if (resources.isEmpty()) {
+            return task;
+        }
+        List<CapabilityResourceInstallEntity> entities = resources.stream()
+            .map(resource -> CapabilityResourceInstallEntity.from(resource, pkg))
+            .toList();
+        return task.then(Mono.defer(() -> resourceRepository.save(entities)
+            .then(processInstalledResources(provider, entities))));
+    }
+
+    private void emitInstalled(Sinks.ManyWithUpstream<ProgressState<InstalledResource>> progress, InstalledResource resource) {
+        progress.emitNext(ProgressState.progress("message.capability_installed_resource", "安装成功", resource),
+            Reactors.emitFailureHandler());
+    }
+
+    private record BaseInstallation(CapabilityContextImpl context, List<InstalledResource> resources) {
     }
 
     private Mono<Void> processInstalledResources(CapabilityProvider provider,

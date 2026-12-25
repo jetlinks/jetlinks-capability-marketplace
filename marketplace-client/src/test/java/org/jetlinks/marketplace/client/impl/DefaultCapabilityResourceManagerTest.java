@@ -1,5 +1,6 @@
 package org.jetlinks.marketplace.client.impl;
 
+import org.hswebframework.ezorm.rdb.mapping.ReactiveDelete;
 import org.hswebframework.ezorm.rdb.mapping.ReactiveQuery;
 import org.hswebframework.ezorm.rdb.mapping.ReactiveRepository;
 import org.hswebframework.ezorm.rdb.mapping.defaults.SaveResult;
@@ -14,6 +15,7 @@ import org.jetlinks.marketplace.CapabilityInfo;
 import org.jetlinks.marketplace.CapabilityOperationContext;
 import org.jetlinks.marketplace.CapabilityOperationEvent;
 import org.jetlinks.marketplace.CapabilityPackage;
+import org.jetlinks.marketplace.CapabilityResource;
 import org.jetlinks.marketplace.CapabilityVersion;
 import org.jetlinks.marketplace.InstalledResource;
 import org.jetlinks.marketplace.ProgressState;
@@ -27,6 +29,9 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.context.support.StaticMessageSource;
+import org.springframework.transaction.ReactiveTransaction;
+import org.springframework.transaction.ReactiveTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -37,6 +42,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -44,6 +50,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -1058,6 +1066,134 @@ class DefaultCapabilityResourceManagerTest {
         assertEquals(List.of(), installedOrder);
         assertTrue(states.stream().anyMatch(state -> state.getType() == ProgressState.Type.error));
         verify(repository, never()).save(any(Collection.class));
+    }
+
+    @Test
+    void commitsBaseAndItsRecordsBeforeInstallingDeferredResources() {
+        var fixture = new StagedInstall();
+        when(fixture.provider.installAfterCommit(any(), anyList())).thenAnswer(call -> {
+            CapabilityProvider.CapabilityContext context = call.getArgument(0);
+            List<InstalledResource> installed = call.getArgument(1);
+            return Flux.deferContextual(ctx -> {
+                assertEquals("project-1", ctx.get("project-marker"));
+                assertEquals(List.of("base-write", "base-commit"), fixture.steps);
+                assertEquals("created-product", installed.get(0).getDataId());
+                assertEquals("1.0.0", context.pkg().getVersion());
+                fixture.steps.add("deferred-install");
+                return Flux.just(resource("metric-config", "config", "created-metric"));
+            });
+        });
+
+        var states = fixture.run();
+
+        assertEquals(List.of("base-write", "base-commit", "deferred-install", "deferred-write", "deferred-commit"), fixture.steps);
+        assertEquals(List.of(TransactionDefinition.PROPAGATION_REQUIRES_NEW,
+                             TransactionDefinition.PROPAGATION_NOT_SUPPORTED,
+                             TransactionDefinition.PROPAGATION_REQUIRES_NEW), fixture.propagations);
+        assertEquals(List.of("created-product", "created-metric"), installedDataIds(states));
+        ArgumentCaptor<org.hswebframework.ezorm.core.StaticMethodReferenceColumn<CapabilityResourceInstallEntity>> columns =
+            ArgumentCaptor.forClass(org.hswebframework.ezorm.core.StaticMethodReferenceColumn.class);
+        verify(fixture.exactDelete).where(columns.capture(), org.mockito.ArgumentMatchers.eq("cap-1"));
+        verify(fixture.exactDelete).and(columns.capture(), org.mockito.ArgumentMatchers.eq("metric-config"));
+        verify(fixture.exactDelete).and(columns.capture(), org.mockito.ArgumentMatchers.eq("config"));
+        verify(fixture.exactDelete).and(columns.capture(), org.mockito.ArgumentMatchers.eq("created-metric"));
+        assertEquals(List.of("capabilityId", "type", "resourceId", "dataId"),
+            columns.getAllValues().stream().map(column -> column.getColumn()).toList());
+        assertFalse(states.stream().anyMatch(state -> state.getType() == ProgressState.Type.error));
+    }
+
+    @Test
+    void doesNotInstallDeferredResourcesWhenBaseCommitFails() {
+        var fixture = new StagedInstall();
+        when(fixture.transactions.commit(fixture.base)).thenReturn(Mono.error(new IllegalStateException("base commit failed")));
+
+        var states = fixture.run();
+
+        assertEquals(List.of("base-write"), fixture.steps);
+        assertEquals(List.of(), installedDataIds(states));
+        assertTrue(states.stream().anyMatch(state -> state.getType() == ProgressState.Type.error));
+        verify(fixture.provider, never()).installAfterCommit(any(), anyList());
+    }
+
+    @Test
+    void retainsCommittedBaseAndDoesNotReplaceOldDeferredRecordsOnFailure() {
+        var fixture = new StagedInstall();
+        var oldBase = installEntity("old-base-record", "cap-1", "device-template", "product", "created-product");
+        var oldMetric = installEntity("old-metric-record", "cap-1", "metric-config", "config", "old-metric");
+        when(fixture.repository.deleteById(List.of("old-base-record"))).thenReturn(Mono.just(1));
+        when(fixture.provider.installAfterCommit(any(), anyList())).thenAnswer(call -> {
+            CapabilityProvider.CapabilityContext context = call.getArgument(0);
+            return context.loadInstallResources().map(InstalledResource::getDataId).collectList().flatMapMany(ids -> {
+                assertEquals(List.of("created-product", "old-metric"), ids);
+                return Flux.error(new IllegalStateException("deferred install failed"));
+            });
+        });
+        var states = fixture.manager.install0("cap-1", "1.0.0", new CapabilityInstallRequest(), List.of(oldBase, oldMetric))
+            .collectList().block(Duration.ofSeconds(5));
+
+        assertEquals(List.of("base-write", "base-commit"), fixture.steps);
+        assertEquals(List.of("created-product"), installedDataIds(states));
+        assertTrue(states.stream().anyMatch(state -> state.getType() == ProgressState.Type.error));
+        verify(fixture.repository).deleteById(List.of("old-base-record"));
+        verify(fixture.repository, never()).deleteById(List.of("old-metric-record"));
+    }
+
+    private List<String> installedDataIds(List<ProgressState<InstalledResource>> states) {
+        return states.stream().map(ProgressState::getExtra)
+            .filter(InstalledResource.class::isInstance).map(InstalledResource.class::cast)
+            .map(InstalledResource::getDataId).toList();
+    }
+
+    private final class StagedInstall {
+        final CapabilityMarketplaceClient client = mock(CapabilityMarketplaceClient.class);
+        @SuppressWarnings("unchecked")
+        final ReactiveRepository<CapabilityResourceInstallEntity, String> repository = mock(ReactiveRepository.class);
+        @SuppressWarnings("unchecked")
+        final ReactiveDelete exactDelete = mock(ReactiveDelete.class, RETURNS_SELF);
+        final CapabilityProvider provider = mock(CapabilityProvider.class);
+        final ReactiveTransactionManager transactions = mock(ReactiveTransactionManager.class);
+        final ReactiveTransaction base = mock(ReactiveTransaction.class);
+        final ReactiveTransaction noTransaction = mock(ReactiveTransaction.class);
+        final ReactiveTransaction deferred = mock(ReactiveTransaction.class);
+        final List<String> steps = new ArrayList<>();
+        final List<Integer> propagations = new ArrayList<>();
+        final DefaultCapabilityResourceManager manager = new DefaultCapabilityResourceManager(client, repository,
+            List.of(), List.of(), transactions);
+
+        @SuppressWarnings("unchecked")
+        StagedInstall() {
+            var pkg = packageFor("cap-1");
+            var packagedMetric = new CapabilityResource();
+            packagedMetric.setType("metric-config");
+            pkg.setResources(List.of(packagedMetric));
+            when(client.download("cap-1", "1.0.0")).thenReturn(Mono.just(pkg));
+            when(client.reportOperationEvent(any())).thenReturn(Mono.empty());
+            when(provider.getId()).thenReturn(PROVIDER_ID);
+            when(provider.postCommitResourceTypes()).thenReturn(Set.of("metric-config"));
+            when(provider.install(any())).thenReturn(Flux.just(resource("device-template", "product", "created-product")));
+            when(repository.save(any(Collection.class))).thenAnswer(call -> Mono.fromSupplier(() -> {
+                Collection<CapabilityResourceInstallEntity> records = call.getArgument(0);
+                steps.add("device-template".equals(records.iterator().next().getType()) ? "base-write" : "deferred-write");
+                return SaveResult.of(1, 0);
+            }));
+            when(repository.createDelete()).thenReturn(exactDelete);
+            when(exactDelete.execute()).thenReturn(Mono.just(1));
+            when(transactions.getReactiveTransaction(any())).thenAnswer(call -> Mono.fromSupplier(() -> {
+                TransactionDefinition definition = call.getArgument(0);
+                propagations.add(definition.getPropagationBehavior());
+                return propagations.size() == 1 ? base : propagations.size() == 2 ? noTransaction : deferred;
+            }));
+            when(transactions.commit(base)).thenReturn(Mono.fromRunnable(() -> steps.add("base-commit")));
+            when(transactions.commit(noTransaction)).thenReturn(Mono.empty());
+            when(transactions.commit(deferred)).thenReturn(Mono.fromRunnable(() -> steps.add("deferred-commit")));
+            when(transactions.rollback(any())).thenReturn(Mono.empty());
+            CapabilityProviders.register(provider);
+        }
+
+        List<ProgressState<InstalledResource>> run() {
+            return manager.install("cap-1", "1.0.0", Map.of()).collectList()
+                .contextWrite(ctx -> ctx.put("project-marker", "project-1")).block(Duration.ofSeconds(5));
+        }
     }
 
     private CapabilityProvider provider(ProviderInstaller installer) {

@@ -11,11 +11,13 @@ import org.jetlinks.marketplace.client.spi.CapabilityInstalledResourcePostProces
 import org.jetlinks.marketplace.client.web.MarketplaceClientController;
 import org.jetlinks.marketplace.client.web.MarketplaceClientResourceController;
 import org.jetlinks.marketplace.spi.CapabilityMarketplaceClient;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.transaction.ReactiveTransactionManager;
 import org.springframework.web.reactive.function.client.WebClient;
 
 import java.util.List;
@@ -51,12 +53,14 @@ public class MarketplaceClientConfiguration {
     public DefaultCapabilityResourceManager capabilityResourceManager(CapabilityMarketplaceClient client,
                                                                       ReactiveRepository<CapabilityResourceInstallEntity, String> resourceRepository,
                                                                       List<CapabilityInstalledResourceInterceptor> installedResourceInterceptors,
-                                                                      List<CapabilityInstalledResourcePostProcessor> installedResourcePostProcessors) {
+                                                                      List<CapabilityInstalledResourcePostProcessor> installedResourcePostProcessors,
+                                                                      ObjectProvider<ReactiveTransactionManager> transactionManager) {
         return new DefaultCapabilityResourceManager(
             client,
             resourceRepository,
             installedResourceInterceptors,
-            installedResourcePostProcessors
+            installedResourcePostProcessors,
+            transactionManager.getIfAvailable()
         );
     }
 
