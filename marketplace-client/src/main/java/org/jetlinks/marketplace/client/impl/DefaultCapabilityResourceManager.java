@@ -546,7 +546,13 @@ public class DefaultCapabilityResourceManager implements CapabilityResourceManag
                         .stream()
                         .filter(resource -> targetDataIds.contains(resource.getDataId()))
                         .toList();
-                    if (matched.isEmpty()) {
+                    // 显式多选时不能静默跳过已解绑或不可见的目标。一个 dataId 可能对应多条资源记录。
+                    long matchedTargetCount = matched
+                        .stream()
+                        .map(CapabilityResourceInstallEntity::getDataId)
+                        .distinct()
+                        .count();
+                    if (matchedTargetCount != targetDataIds.size()) {
                         return Mono.error(new ValidationException.NoStackTrace("error.capability_upgrade_target_not_found"));
                     }
                     return Mono.just(matched);

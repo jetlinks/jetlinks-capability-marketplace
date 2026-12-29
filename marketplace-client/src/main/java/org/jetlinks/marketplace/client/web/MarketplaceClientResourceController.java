@@ -51,7 +51,8 @@ public class MarketplaceClientResourceController {
                                                           @RequestBody(required = false) Mono<CapabilityInstallRequest> request) {
         return request
             .defaultIfEmpty(new CapabilityInstallRequest())
-            .flatMapMany(payload -> resourceManager.upgrade(id, version, payload));
+            .flatMapMany(payload -> resourceManager.upgrade(id, version, payload))
+            .onErrorResume(err-> Mono.just(ProgressState.error(err)));
     }
 
     @PostMapping("/capabilities/{type}/installed")

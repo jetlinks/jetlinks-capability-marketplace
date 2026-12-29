@@ -29,6 +29,13 @@ Provider 可通过 `CapabilityContext.monitor().recorder()` 记录结构化动�
 `CapabilityOperationContext` 只保存 `operationId`，不承载项目、用户、来源或运行时等业务字段；
 这些信息由调用侧已有的租户、认证或链路上下文解析。
 
+## 指定升级目标
+
+`POST /marketplace/capabilities/{id}/{version}/_upgrade` 的 `upgrade.targetDataIds` 可指定同一能力的多个本地实例。
+`DefaultCapabilityResourceManager#resolveUpgradeTargets` 在权限过滤后按不同的 `dataId` 核对全部显式目标。
+任一目标不可见、未安装或已解除安装关系时，整批返回 `error.capability_upgrade_target_not_found`，不下载或写入部分目标。
+该规则适用于所有能力类型。同一目标的多条安装记录会一并传给 Provider，未指定目标的升级语义保持不变。
+
 ## 能力依赖安装
 
 能力包中的 `CapabilityInfo.dependencies` 会在主能力 Provider 执行前处理。依赖能力按声明顺序安装，

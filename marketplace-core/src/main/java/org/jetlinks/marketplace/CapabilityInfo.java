@@ -43,4 +43,11 @@ public class CapabilityInfo implements Serializable {
     private Map<String, CapabilityInstallRequest> dependenciesInstallRequest;
 
     private Map<String, Object> metadata;
+
+    private String creatorId;
+    private String creatorName;
+    private Long createTime;
+    private String modifierId;
+    private String modifierName;
+    private Long modifyTime;
 }
